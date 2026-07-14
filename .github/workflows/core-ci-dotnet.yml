@@ -1,0 +1,206 @@
+---
+name: Audit, Build, Test & Publish - .NET
+  
+on: 
+  workflow_call: 
+    inputs:  # Docker build/audit inputs 
+      context: 
+        description: 'The context to use for the Docker build (default: current directory)'
+        required: false 
+        default: . 
+        type: string 
+      dockerfilePath: 
+        description: 'The path to the Dockerfile to use for the build (default: Dockerfile)' 
+        required: false 
+        default: Dockerfile 
+        type: string 
+      buildArgs: 
+        description: 'Build arguments to pass to the Docker build command (optional). Use a secret for sensitive values.' 
+        required: false 
+        type: string 
+      publishImage: 
+        description: 'Whether to push the built image to the registry (default: false)' 
+        required: false 
+        default: false 
+        type: boolean
+      # .NET inputs
+      solution:
+        description: 'The path to the solution file to test (e.g., src/MyProject.sln)'
+        required: true
+        type: string
+      dotnetVersion:
+        description: 'The version of the .NET SDK to use for the tests (default: 8.0.x)'
+        required: false
+        default: 8.0.x
+        type: string
+      nugetSourceUrl:
+        description: 'The URL of the NuGet source to use for restoring packages'
+        required: false
+        default: https://api.nuget.org/v3/index.json
+        type: string
+      enableCache:
+        description: 'Whether to enable caching for the .NET SDK (default: false)'
+        required: false
+        default: false
+        type: boolean
+      configuration:
+        description: 'The build configuration to use for the tests (default: Release)'
+        required: false
+        default: Release
+        type: string
+      testFilter:
+        description: 'Optional filter passed to dotnet test (e.g., TestCategory=Unit)'
+        required: false
+        default: ''
+        type: string
+
+    secrets:
+      nugetAuthToken:
+        description: 'Personal Access Token (PAT) for private NuGet feeds (optional)'
+        required: false
+      buildArgsSecret:
+        description: 'Optional build args secret to pass to docker build (if needed)'
+        required: false
+jobs: 
+  trivy-scan:
+    runs-on: ubuntu-latest
+    permissions: 
+      contents: read
+      packages: write 
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Docker image for scanning
+        uses: docker/build-push-action@v4
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfilePath }}
+          build-args: ${{ inputs.buildArgs }}
+          load: true
+          tags: funding-service-trivy-scan:${{ github.sha }}
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@v0.2.0
+        with:
+          image-ref: funding-service-trivy-scan:${{ github.sha }}
+          format: table
+          exit-code: 1
+          ignore-unfixed: true
+          severity: CRITICAL
+
+  nuget-audit:
+    runs-on: ubuntu-latest
+    permissions: 
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup dotnet
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: ${{ inputs.dotnetVersion }}
+          source-url: ${{ inputs.nugetSourceUrl }}
+          cache: ${{ inputs.enableCache }}
+        env:
+          NUGET_AUTH_TOKEN: ${{ secrets.nugetAuthToken }}
+
+      - name: Display dotnet version
+        run: dotnet --version
+
+      - name: Restore .NET dependencies
+        run: dotnet restore ${{ inputs.solution }}
+
+      - name: Check for vulnerable NuGet packages
+        run: dotnet list package --vulnerable --include-transitive ${{ inputs.solution }}
+
+  dotnet-test:
+    runs-on: ubuntu-latest
+    permissions: 
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup dotnet
+        uses: actions/setup-dotnet@v3
+        with:
+          dotnet-version: ${{ inputs.dotnetVersion }}
+          source-url: ${{ inputs.nugetSourceUrl }}
+          cache: ${{ inputs.enableCache }}
+        env:
+          NUGET_AUTH_TOKEN: ${{ secrets.nugetAuthToken }}
+
+      - name: Display dotnet version
+        run: dotnet --version
+
+      - name: Restore .NET dependencies
+        run: dotnet restore ${{ inputs.solution }}
+
+      - name: Build solution
+        run: dotnet build ${{ inputs.solution }} --configuration ${{ inputs.configuration }} --no-restore
+
+      - name: Run tests with coverage (with filter)
+        if: ${{ inputs.testFilter != '' }}
+        run: |
+          dotnet test -c ${{ inputs.configuration }} -l trx --results-directory artifacts/tests/output --collect "Code coverage" --filter "${{ inputs.testFilter }}" ${{ inputs.solution }}
+
+      - name: Run tests with coverage (no filter)
+        if: ${{ inputs.testFilter == '' }}
+        run: |
+          dotnet test -c ${{ inputs.configuration }} -l trx --results-directory artifacts/tests/output --collect "Code coverage" ${{ inputs.solution }}
+
+      - name: Generate UUID
+        id: generate-uuid
+        if: ${{ always() }}
+        run: echo "uuid=$(uuidgen)" >> $GITHUB_OUTPUT
+
+      - name: Upload test artifacts
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ steps.generate-uuid.outputs.uuid }}
+          path: artifacts/tests/output/**
+
+  publish-image:
+    needs: [trivy-scan, nuget-audit, dotnet-test]
+    runs-on: ubuntu-latest
+    permissions: 
+      contents: read
+      packages: write 
+      id-token: write
+    if: ${{ inputs.publishImage == true }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v4
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=raw,value=${{ github.run_id }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v4
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfilePath }}
+          build-args: ${{ secrets.buildArgsSecret || inputs.buildArgs }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Complete
+        run: echo "Audit, build, test and publish completed successfully."
